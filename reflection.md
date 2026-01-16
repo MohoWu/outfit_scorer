@@ -19,8 +19,8 @@ Use this **STAR (Situation, Task, Action, Result)** structure to tell the story 
 > I pivoted from Classification to **Ranking** using **Margin Ranking Loss**. Instead of forcing absolute scores (0 vs 1), I just forced the model to satisfy the constraint: `Score(Positive) > Score(Negative)`.
 > To make the model robust, I implemented a **Hierarchical Loss**:
 > 1. **Positive > Good Match:** (The perfect item must beat the 'acceptable' item).
-> 2. **Good Match > Hard Negative:** (The acceptable item must beat the visual twin).
-> 3. **Hard Negative > Random Negative:** (Even the wrong item should score higher than random noise)."
+> 2. **Good Match > Random Negative:** (Good match should beat random noise).
+> 3. **Random Negative > Hard Negative:** (Even the random noise should score higher than hard no matches)."
 > 
 > 
 
