@@ -226,7 +226,9 @@ class OutfitTransformer(PreTrainedModel):
 
         return predictions
 
-    def save_with_code(self, save_directory: str, code_path: str | None = None, **kwargs) -> None:
+    def save_with_code(
+        self, save_directory: str, code_path: str | None = None, **kwargs
+    ) -> None:
         """
         Save model, config, and source code to a directory.
 
@@ -537,3 +539,94 @@ class InferenceEngine:
                 break
 
         return result
+
+
+# =============================================================================
+# Helper functions for loading from HuggingFace Hub
+# =============================================================================
+
+
+def load_model(
+    repo_id: str = "mohowu/outfit-recommendation",
+    device: torch.device | str | None = None,
+) -> OutfitTransformer:
+    """
+    Load OutfitTransformer model from HuggingFace Hub.
+
+    Args:
+        repo_id: HuggingFace model repository ID
+        device: Device to load model on. If None, uses CUDA if available.
+
+    Returns:
+        OutfitTransformer model in eval mode
+    """
+    from transformers import AutoModel
+
+    if device is None:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    model = AutoModel.from_pretrained(repo_id, trust_remote_code=True)
+    model.to(device)  # type: ignore[operator]
+    model.eval()
+    return model  # type: ignore[return-value]
+
+
+def load_inference_engine(
+    inventory: dict[str, dict],
+    repo_id: str = "mohowu/outfit-recommendation",
+    device: torch.device | str | None = None,
+) -> InferenceEngine:
+    """
+    Load model and create an InferenceEngine ready for outfit generation.
+
+    Args:
+        inventory: Dict mapping item_id -> {"embedding": [...], "category": "..."}
+        repo_id: HuggingFace model repository ID
+        device: Device to run inference on. If None, uses CUDA if available.
+
+    Returns:
+        InferenceEngine ready for generating outfits
+
+    Example:
+        engine = load_inference_engine(inventory=my_inventory)
+        outfit = engine.generate(seed_item_ids=["item_123"])
+    """
+    if device is None:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    model = load_model(repo_id=repo_id, device=device)
+    return InferenceEngine(model=model, inventory=inventory, device=device)  # type: ignore[return-value]
+
+
+# =============================================================================
+# Bootstrap snippet for other projects (copy this)
+# =============================================================================
+
+BOOTSTRAP_SNIPPET = '''
+# === Load OutfitTransformer in another project ===
+# Copy this snippet - no local outfit_transformer.py needed!
+
+def _load_outfit_module(repo_id: str = "mohowu/outfit-recommendation"):
+    """Download and import outfit_transformer module from HuggingFace."""
+    import importlib.util
+    import sys
+    from huggingface_hub import hf_hub_download
+
+    module_path = hf_hub_download(repo_id, "outfit_transformer.py")
+    spec = importlib.util.spec_from_file_location("outfit_transformer", module_path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["outfit_transformer"] = module
+    spec.loader.exec_module(module)
+    return module
+
+# Load the module
+outfit_transformer = _load_outfit_module()
+
+# Now use the helper functions:
+engine = outfit_transformer.load_inference_engine(inventory=your_inventory)
+outfit = engine.generate(seed_item_ids=["item_123"], fill_slots=["outerwear"])
+
+# Or load just the model:
+model = outfit_transformer.load_model()
+# === End Bootstrap ===
+'''
