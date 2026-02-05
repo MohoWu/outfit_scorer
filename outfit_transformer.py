@@ -12,6 +12,7 @@ Compatible with Hugging Face Transformers library:
 """
 
 import logging
+import random
 
 import torch
 import torch.nn as nn
@@ -29,7 +30,7 @@ CATEGORY_TO_SLOT = {
     # TOP_CATEGORIES
     "t-shirts": 0,
     "blouses": 0,
-    "tshirts": 0,
+    "shirts": 0,
     "knitwear": 0,
     "camisole": 0,
     "tank tops": 0,
@@ -405,40 +406,94 @@ class InferenceEngine:
         return category in FULL_BODY_CATEGORIES
 
     def _find_best_match(
-        self, prediction: Tensor, slot: int
+        self,
+        prediction: Tensor,
+        slot: int,
+        similarity_threshold: float = 0.8,
+        exclude_ids: set[str] | None = None,
     ) -> tuple[str | None, float]:
         """
-        Find the best matching inventory item for a predicted embedding.
+        Find a matching inventory item for a predicted embedding.
+
+        If any items have similarity > threshold, randomly select one of them.
+        Otherwise, return the item with highest similarity.
 
         Args:
             prediction: (768,) - Predicted embedding
             slot: Slot index to search in
+            similarity_threshold: Threshold for random selection (default: 0.8)
+            exclude_ids: Set of item IDs to exclude from selection
 
         Returns:
             Tuple of (item_id, cosine_similarity) or (None, -1.0) if no items in slot
         """
-        if slot not in self.slot_embeddings or len(self.slot_embeddings[slot]) == 0:
+        # Slot 1 (layering_top) uses the same categories as slot 0 (top)
+        search_slot = 0 if slot == 1 else slot
+
+        if (
+            search_slot not in self.slot_embeddings
+            or len(self.slot_embeddings[search_slot]) == 0
+        ):
             return None, -1.0
 
+        exclude_ids = exclude_ids or set()
+
         pred_norm = F.normalize(prediction.unsqueeze(0), p=2, dim=-1)
-        inv_norm = F.normalize(self.slot_embeddings[slot], p=2, dim=-1)
+        inv_norm = F.normalize(self.slot_embeddings[search_slot], p=2, dim=-1)
         similarities = (pred_norm @ inv_norm.T).squeeze(0)
 
-        best_idx = int(similarities.argmax().item())
-        best_sim = float(similarities[best_idx].item())
-        best_id = self.slot_item_ids[slot][best_idx]
+        # Create mask for excluded items
+        item_ids = self.slot_item_ids[search_slot]
+        exclude_mask = torch.tensor(
+            [item_id in exclude_ids for item_id in item_ids],
+            dtype=torch.bool,
+            device=similarities.device,
+        )
+        # Set excluded items to -inf so they won't be selected
+        similarities = similarities.masked_fill(exclude_mask, float("-inf"))
+
+        # Check if any valid items remain
+        valid_mask = ~exclude_mask
+        if not valid_mask.any():
+            return None, -1.0
+
+        # Find items above threshold (excluding excluded items)
+        above_threshold_mask = (similarities > similarity_threshold) & valid_mask
+        above_threshold_indices = torch.where(above_threshold_mask)[0]
+
+        if len(above_threshold_indices) > 0:
+            # Randomly select from items above threshold
+            selected_idx = int(random.choice(above_threshold_indices.tolist()))
+            selected_sim = float(similarities[selected_idx].item())
+            selected_id = item_ids[selected_idx]
+            logger.debug(
+                f"Slot {slot} - Randomly selected from {len(above_threshold_indices)} items "
+                f"above threshold {similarity_threshold}: {selected_id} (sim: {selected_sim:.4f})"
+            )
+        else:
+            # Fall back to highest similarity among valid items
+            selected_idx = int(similarities.argmax().item())
+            selected_sim = float(similarities[selected_idx].item())
+            selected_id = item_ids[selected_idx]
+            logger.debug(
+                f"Slot {slot} - No items above threshold {similarity_threshold}, "
+                f"using best match: {selected_id} (sim: {selected_sim:.4f})"
+            )
 
         # Log top 10 similarity scores
-        top_k = min(10, len(similarities))
-        top_sims, top_indices = torch.topk(similarities, top_k)
-        top_scores = [
-            (self.slot_item_ids[slot][idx], float(sim))
-            for idx, sim in zip(top_indices.tolist(), top_sims.tolist())
-        ]
-        logger.debug(f"Slot {slot} - Best similarity: {best_sim:.4f} (item: {best_id})")
-        logger.debug(f"Slot {slot} - Top {top_k} similarities: {top_scores}")
+        top_k: int = min(10, int(valid_mask.sum().item()))
+        if top_k > 0:
+            # Reset excluded items for logging (show actual similarities)
+            log_similarities = (pred_norm @ inv_norm.T).squeeze(0)
+            log_similarities = log_similarities.masked_fill(exclude_mask, float("-inf"))
+            top_sims, top_indices = torch.topk(log_similarities, top_k)
+            top_scores = [
+                (item_ids[idx], float(sim))
+                for idx, sim in zip(top_indices.tolist(), top_sims.tolist())
+            ]
+            logger.debug(f"Slot {slot} - Top {top_k} similarities: {top_scores}")
 
-        return best_id, best_sim
+        return selected_id, selected_sim
 
     @torch.no_grad()
     def generate(
@@ -514,8 +569,10 @@ class InferenceEngine:
                 filled_slots.add(slot)
 
         result: dict[int, str | None] = {i: None for i in range(NUM_SLOTS)}
+        used_item_ids: set[str] = set()
         for slot, item_id in seed_slots.items():
             result[slot] = item_id
+            used_item_ids.add(item_id)
 
         slots_to_predict = set(range(NUM_SLOTS)) - filled_slots
 
@@ -536,7 +593,11 @@ class InferenceEngine:
 
             best_slot, best_item_id, best_sim = -1, None, -1.0
             for slot in slots_to_predict:
-                item_id, sim = self._find_best_match(predictions[0, slot], slot)
+                # For slot 1 (layering_top), exclude items already used in slot 0
+                exclude_ids = used_item_ids if slot == 1 else None
+                item_id, sim = self._find_best_match(
+                    predictions[0, slot], slot, exclude_ids=exclude_ids
+                )
                 if item_id and sim > best_sim:
                     best_slot, best_item_id, best_sim = slot, item_id, sim
 
@@ -544,6 +605,7 @@ class InferenceEngine:
                 filled_slots.add(best_slot)
                 slots_to_predict.discard(best_slot)
                 result[best_slot] = best_item_id
+                used_item_ids.add(best_item_id)
                 outfit[0, best_slot] = torch.tensor(
                     self.inventory[best_item_id]["embedding"],
                     dtype=torch.float32,

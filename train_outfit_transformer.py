@@ -185,7 +185,9 @@ class OutfitSlotDataset(Dataset):
         for item_id in outfit:
             slot = self._get_item_slot(item_id)
             if slot < 0:
-                continue  # Skip items with unknown category
+                category = self.inventory[item_id]["category"]
+                logger.warning(f"Item {item_id} has unknown category '{category}', skipping")
+                continue
 
             # Handle two tops: if slot 0 is already filled, use slot 1 (layering)
             if slot == 0 and not empty_mask[0]:
