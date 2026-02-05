@@ -31,6 +31,7 @@ class OutfitCompatibilityModel(nn.Module):
         mlp_hidden: int = 1024,
         dropout: float = 0.0,
         max_seq_len: int = 10,
+        num_failure_classes: int = 5,
     ):
         super().__init__()
         self.embed_dim = embed_dim
@@ -47,7 +48,7 @@ class OutfitCompatibilityModel(nn.Module):
             self.cls_token = nn.Parameter(torch.randn(1, 1, embed_dim))
 
             # Learnable positional encoding (max_seq_len + 1 for CLS token)
-            self.pos_encoding = nn.Parameter(torch.randn(1, max_seq_len + 1, embed_dim))
+            # self.pos_encoding = nn.Parameter(torch.randn(1, max_seq_len + 1, embed_dim))
 
             # Transformer encoder
             encoder_layer = nn.TransformerEncoderLayer(
@@ -64,14 +65,23 @@ class OutfitCompatibilityModel(nn.Module):
         else:
             logger.info("Bypass mode: using Masked Mean Pooling (no Transformer)")
 
-        # MLP scoring head
+        # Shared backbone for scoring and failure classification
         # Input: concat(product, diff, dot_prod) -> 2 * embed_dim + 1
-        self.scoring_head = nn.Sequential(
+        self.mlp_backbone = nn.Sequential(
             nn.Linear(2 * embed_dim + 1, mlp_hidden),
             nn.ReLU(),
             nn.Dropout(dropout),
-            nn.Linear(mlp_hidden, 1),
+            nn.Linear(mlp_hidden, mlp_hidden // 2),
+            nn.ReLU(),
+            nn.Dropout(dropout),
         )
+
+        # Score head (compatibility)
+        self.score_head = nn.Linear(mlp_hidden // 2, 1)
+
+        # Failure classifier (multi-label)
+        self.num_failure_classes = num_failure_classes
+        self.failure_classifier = nn.Linear(mlp_hidden // 2, num_failure_classes)
 
         self._init_weights()
 
@@ -79,7 +89,7 @@ class OutfitCompatibilityModel(nn.Module):
         """Initialize weights with small values for stable training."""
         if self.num_layers > 0:
             nn.init.normal_(self.cls_token, std=0.02)
-            nn.init.normal_(self.pos_encoding, std=0.02)
+            # nn.init.normal_(self.pos_encoding, std=0.02)
 
     def encode_context(
         self,
@@ -107,7 +117,7 @@ class OutfitCompatibilityModel(nn.Module):
             x = torch.cat([cls_tokens, context_items], dim=1)
 
             # Add positional encoding (slice to actual sequence length)
-            x = x + self.pos_encoding[:, : S + 1, :]
+            # x = x + self.pos_encoding[:, : S + 1, :]
 
             # Prepend False for CLS token in padding mask (CLS is never masked)
             if padding_mask is not None:
@@ -171,10 +181,64 @@ class OutfitCompatibilityModel(nn.Module):
         # Concatenate features: product, diff, dot_prod
         combined = torch.cat([product, diff, dot_prod], dim=-1)
 
-        # Pass through MLP and squeeze last dim
-        scores = self.scoring_head(combined).squeeze(-1)
+        # Pass through backbone and score head
+        backbone_features = self.mlp_backbone(combined)
+        scores = self.score_head(backbone_features).squeeze(-1)
 
         return scores
+
+    def forward_train(
+        self,
+        context_items: Tensor,
+        candidates: Tensor,
+        context_mask: Optional[Tensor] = None,
+    ) -> tuple[Tensor, Tensor]:
+        """
+        Training forward pass with failure prediction.
+
+        Args:
+            context_items: (B, S, D) - batch of outfit context embeddings
+            candidates: (B, K, D) - batch of candidate item embeddings
+            context_mask: (B, S) optional - True for positions to ignore (padding)
+
+        Returns:
+            scores: (B, K) compatibility scores
+            failure_logits: (B, K, num_failure_classes)
+        """
+        B, K, D = candidates.shape
+
+        # Step A: Encode context via Transformer
+        context_vec = self.encode_context(context_items, context_mask)  # (B, D)
+
+        # Step B: Broadcast context to match candidates
+        context_expanded = context_vec.unsqueeze(1).expand(-1, K, -1)  # (B, K, D)
+
+        # Step C: Flatten for feature computation
+        ctx_flat = context_expanded.reshape(B * K, D)  # (B*K, D)
+        cand_flat = candidates.reshape(B * K, D)  # (B*K, D)
+
+        # L2 normalize and scale
+        ctx_norm = F.normalize(ctx_flat, p=2, dim=-1) * self.input_scale
+        cand_norm = F.normalize(cand_flat, p=2, dim=-1) * self.input_scale
+
+        # Feature interaction
+        product = ctx_norm * cand_norm
+        diff = torch.abs(ctx_norm - cand_norm)
+        dot_prod = product.sum(dim=-1, keepdim=True)
+        features = torch.cat([product, diff, dot_prod], dim=-1)  # (B*K, 2D+1)
+
+        # Step D: Backbone
+        hidden = self.mlp_backbone(features)  # (B*K, 512)
+
+        # Step E: Heads
+        scores = self.score_head(hidden).squeeze(-1)  # (B*K,)
+        failure_logits = self.failure_classifier(hidden)  # (B*K, num_classes)
+
+        # Reshape to batch
+        scores = scores.view(B, K)
+        failure_logits = failure_logits.view(B, K, -1)
+
+        return scores, failure_logits
 
     def forward(
         self,
@@ -183,318 +247,143 @@ class OutfitCompatibilityModel(nn.Module):
         padding_mask: Optional[Tensor] = None,
     ) -> Tensor:
         """
-        Convenience method: encode context and compute score in one call.
+        Inference forward - returns scores only.
 
         Args:
             context_items: (B, S, D) - batch of outfit context embeddings
-            candidate_items: (B, D) - batch of candidate item embeddings
+            candidate_items: (B, D) or (B, K, D) - batch of candidate item embeddings
             padding_mask: (B, S) optional - True for positions to ignore (padding)
 
         Returns:
-            scores: (B,) - compatibility scores
+            scores: (B,) for single candidate or (B, K) for multiple candidates
         """
-        context_vec = self.encode_context(context_items, padding_mask)
-        return self.score(context_vec, candidate_items)
+        # Encode context
+        context_vec = self.encode_context(context_items, padding_mask)  # (B, D)
+
+        # Handle single candidate vs multiple candidates
+        if candidate_items.dim() == 2:
+            # Single candidate per sample: (B, D)
+            return self.score(context_vec, candidate_items)  # (B,)
+        else:
+            # Multiple candidates: (B, K, D)
+            B, K, D = candidate_items.shape
+            context_expanded = context_vec.unsqueeze(1).expand(-1, K, -1)
+
+            ctx_flat = context_expanded.reshape(B * K, -1)
+            cand_flat = candidate_items.reshape(B * K, -1)
+
+            scores = self.score(ctx_flat, cand_flat)  # (B*K,)
+            return scores.view(B, K)
 
 
-def compute_batch_loss(
-    model: OutfitCompatibilityModel,
-    context_embeddings: Tensor,
-    pos_item_embeddings: Tensor,
-    hard_neg_embeddings: Tensor,
-    custom_targets: Optional[Tensor] = None,
-    pos_collision_mask: Optional[Tensor] = None,
+def compute_listwise_loss(
+    scores: Tensor,
+    labels: Tensor,
+    failure_logits: Tensor,
+    failure_targets: Tensor,
+    failure_loss_weight: float = 5.0,
 ) -> Tensor:
     """
-    Compute hierarchical margin ranking loss for outfit compatibility.
+    Hierarchical ranking loss with failure prediction.
 
-    Enforces strict ordering: Positive > Good > Negative using margin ranking loss.
-
-    Rank hierarchy:
-    - Rank 1: True Positives (diagonal + positive collisions)
-    - Rank 2: Good Matches (from custom_targets lookup, sparse)
-    - Rank 3: Hard Negatives (from hard_neg_embeddings)
+    Label hierarchy: 3 (Positive) > 2 (Good Match) > 1 (Random) > 0 (Hard Negative)
+    Label -1 is ignored (padding).
 
     Args:
-        model: The OutfitCompatibilityModel instance
-        context_embeddings: (N, D) - context vectors from transformer
-        pos_item_embeddings: (N, D) - positive item embeddings
-        hard_neg_embeddings: (N, D) - hard negative embeddings for each sample
-        custom_targets: (N, N) optional - custom target matrix for in-batch pairs.
-                        Values 0 < target < 0.99 indicate "good matches".
-        pos_collision_mask: (N, N) optional - boolean mask where True indicates
-                            duplicate positive items (same item at indices i and j).
+        scores: (B, K) - compatibility scores for each candidate
+        labels: (B, K) - labels: 3=positive, 2=good_match, 1=random, 0=hard_neg, -1=padding
+        failure_logits: (B, K, num_classes) - failure prediction logits
+        failure_targets: (B, K, num_classes) - ground truth failure labels
+        failure_loss_weight: Weight for failure prediction loss
 
     Returns:
-        loss: scalar tensor - hierarchical margin ranking loss
+        loss: scalar tensor - combined ranking and failure prediction loss
     """
-    N, _ = context_embeddings.shape
-    device = context_embeddings.device
+    B, K = scores.shape
+    device = scores.device
 
-    # Step 1: Compute all pairwise scores (N x N)
-    context_expanded = context_embeddings.unsqueeze(1).expand(-1, N, -1)
-    pos_expanded = pos_item_embeddings.unsqueeze(0).expand(N, -1, -1)
-    all_scores = model.score(context_expanded, pos_expanded)  # (N, N)
+    # Create masks for each label type
+    mask_pos = labels == 3  # (B, K)
+    mask_good = labels == 2  # (B, K)
+    mask_rand = labels == 1  # (B, K)
+    mask_hard = labels == 0  # (B, K)
 
-    # Step 2: Extract pos_scores (diagonal) and compute neg_scores
-    pos_scores = all_scores.diagonal()  # (N,)
+    def safe_min(scores: Tensor, mask: Tensor) -> Tensor:
+        """Min over masked positions, returns inf if no valid positions."""
+        masked = scores.masked_fill(~mask, float("inf"))
+        return masked.min(dim=-1).values  # (B,)
 
-    # Compute neg_scores: score context[i] vs hard_neg[i]
-    neg_scores = (
-        model.score(
-            context_embeddings.unsqueeze(1),  # (N, 1, D)
-            hard_neg_embeddings.unsqueeze(1),  # (N, 1, D)
-        )
-        .squeeze(-1)
-        .squeeze(-1)
-    )  # (N,)
+    def safe_max(scores: Tensor, mask: Tensor) -> Tensor:
+        """Max over masked positions, returns -inf if no valid positions."""
+        masked = scores.masked_fill(~mask, float("-inf"))
+        return masked.max(dim=-1).values  # (B,)
 
-    # Step 3: Loss 1 - Baseline (Positive > Negative, margin=0.3)
-    target_ones = torch.ones(N, device=device)
-    loss_base = F.margin_ranking_loss(
-        pos_scores, neg_scores, target=target_ones, margin=0.3
-    )
+    min_pos = safe_min(scores, mask_pos)  # (B,)
+    max_good = safe_max(scores, mask_good)  # (B,)
+    min_good = safe_min(scores, mask_good)  # (B,)
+    max_rand = safe_max(scores, mask_rand)  # (B,)
+    min_rand = safe_min(scores, mask_rand)  # (B,)
+    max_hard = safe_max(scores, mask_hard)  # (B,)
 
-    # Step 4: Build masks for different ranking tiers
-    # Positive mask: diagonal + collisions (Rank 1)
-    pos_mask = torch.eye(N, dtype=torch.bool, device=device)
-    if pos_collision_mask is not None:
-        pos_mask = pos_mask | pos_collision_mask
+    # Check which samples have each tier
+    has_pos = mask_pos.any(dim=-1)  # (B,)
+    has_good = mask_good.any(dim=-1)  # (B,)
+    has_rand = mask_rand.any(dim=-1)  # (B,)
+    has_hard = mask_hard.any(dim=-1)  # (B,)
 
-    # Good match mask (Rank 2)
-    if custom_targets is not None:
-        ct = custom_targets[:N, :N].to(device)
-        good_match_mask = (ct > 0.0) & (ct < 0.99)
+    # Constraint A: min(Pos) > max(Good) + 0.1
+    # Only apply where both pos and good exist
+    margin_a = 0.1
+    valid_a = has_pos & has_good
+    loss_a = F.relu(max_good - min_pos + margin_a)  # (B,)
+    loss_a = (loss_a * valid_a).sum() / valid_a.sum().clamp(min=1)
+
+    # Constraint B: min(Good) > max(Random) + 0.3
+    # Fallback: min(Pos) > max(Random) + 0.4 if no good matches
+    margin_b = 0.3
+    margin_b_fallback = 0.4
+
+    valid_b = has_good & has_rand
+    loss_b = F.relu(max_rand - min_good + margin_b)
+    loss_b = (loss_b * valid_b).sum() / valid_b.sum().clamp(min=1)
+
+    # Fallback when no good matches
+    valid_b_fallback = has_pos & has_rand & ~has_good
+    loss_b_fallback = F.relu(max_rand - min_pos + margin_b_fallback)
+    loss_b_fallback = (
+        loss_b_fallback * valid_b_fallback
+    ).sum() / valid_b_fallback.sum().clamp(min=1)
+
+    # Constraint C: min(Random) > max(Hard) + 0.1
+    margin_c = 0.1
+    valid_c = has_rand & has_hard
+    loss_c = F.relu(max_hard - min_rand + margin_c)
+    loss_c = (loss_c * valid_c).sum() / valid_c.sum().clamp(min=1)
+
+    # Failure prediction loss (only on hard negatives)
+    # Flatten to get valid hard negative positions
+    hard_mask_flat = mask_hard.view(-1)  # (B*K,)
+    failure_logits_flat = failure_logits.view(-1, failure_logits.shape[-1])  # (B*K, C)
+    failure_targets_flat = failure_targets.view(
+        -1, failure_targets.shape[-1]
+    )  # (B*K, C)
+
+    if hard_mask_flat.any():
+        valid_logits = failure_logits_flat[hard_mask_flat]
+        valid_targets = failure_targets_flat[hard_mask_flat]
+        loss_failure = F.binary_cross_entropy_with_logits(valid_logits, valid_targets)
     else:
-        good_match_mask = torch.zeros(N, N, dtype=torch.bool, device=device)
-    # Exclude positive collisions from good match mask
-    good_match_mask = good_match_mask & ~pos_mask
+        loss_failure = torch.tensor(0.0, device=device)
 
-    # Random negative mask: off-diagonal, not positive, not good match (Rank 3)
-    random_neg_mask = ~pos_mask & ~good_match_mask
-
-    num_good_matches = good_match_mask.sum().item()
-    num_random_negs = random_neg_mask.sum().item()
-    logger.info(
-        f"Hierarchical loss: N={N}, good_matches={num_good_matches}, "
-        f"random_negs={num_random_negs}, "
-        f"pos_collisions={pos_collision_mask.sum().item() if pos_collision_mask is not None else 0}"
+    # Total loss
+    total_loss = (
+        loss_a + loss_b + loss_b_fallback + loss_c + failure_loss_weight * loss_failure
     )
 
-    # Step 5: Compute random negative scores per row (hardest in-batch negative)
-    # Mask out non-random-neg positions with -inf, then take max per row
-    random_neg_scores_matrix = all_scores.clone()
-    random_neg_scores_matrix[~random_neg_mask] = float("-inf")
-    random_neg_scores_per_row, _ = random_neg_scores_matrix.max(dim=1)  # (N,)
-
-    # Step 6: Compute hierarchical losses
-    # Loss 1: Positive > Hard Negative (strongest separation, margin=0.3)
-    # Already computed as loss_base
-
-    # Loss 2: Random Negative > Hard Negative (margin=0.1)
-    target_ones = torch.ones(N, device=device)
-    loss_random_vs_hard = F.margin_ranking_loss(
-        random_neg_scores_per_row, neg_scores, target=target_ones, margin=0.1
-    )
-
-    # Initialize total loss
-    total_loss = loss_base + loss_random_vs_hard
-    loss_pos_vs_good_val = "N/A"
-    loss_good_vs_random_val = "N/A"
-
-    # Step 7: Compute good match losses (if any good matches exist)
-    if num_good_matches > 0:
-        rows, _ = good_match_mask.nonzero(as_tuple=True)
-        good_scores = all_scores[good_match_mask]  # (num_good_matches,)
-        associated_pos_scores = pos_scores[rows]  # (num_good_matches,)
-        associated_random_neg_scores = random_neg_scores_per_row[rows]  # (num_good_matches,)
-
-        target_ones_good = torch.ones(good_scores.shape[0], device=device)
-
-        # Loss 3: Positive > Good (fine-grained separation, margin=0.1)
-        loss_pos_vs_good = F.margin_ranking_loss(
-            associated_pos_scores, good_scores, target=target_ones_good, margin=0.1
-        )
-
-        # Loss 4: Good > Random Negative (margin=0.15)
-        loss_good_vs_random = F.margin_ranking_loss(
-            good_scores, associated_random_neg_scores, target=target_ones_good, margin=0.15
-        )
-
-        total_loss = total_loss + loss_pos_vs_good + loss_good_vs_random
-        loss_pos_vs_good_val = f"{loss_pos_vs_good.item():.4f}"
-        loss_good_vs_random_val = f"{loss_good_vs_random.item():.4f}"
-
     logger.info(
-        f"Losses: base={loss_base.item():.4f}, pos_vs_good={loss_pos_vs_good_val}, "
-        f"good_vs_random={loss_good_vs_random_val}, random_vs_hard={loss_random_vs_hard.item():.4f}"
+        f"Losses: A={loss_a.item():.4f}, B={loss_b.item():.4f}, "
+        f"B_fallback={loss_b_fallback.item():.4f}, C={loss_c.item():.4f}, "
+        f"failure={loss_failure.item():.4f}"
     )
 
     return total_loss
-
-
-# if __name__ == "__main__":
-#     print("=" * 60)
-#     print("Soft-Target BCE Verification")
-#     print("=" * 60)
-
-#     # Create dummy model with smaller dimensions for testing
-#     model = OutfitCompatibilityModel(embed_dim=64, num_heads=4, num_layers=1)
-#     model.eval()
-#     print(f"\nModel created with embed_dim=64")
-
-#     # Create dummy batch (N=4)
-#     N, D = 4, 64
-#     torch.manual_seed(42)
-#     context_emb = torch.randn(N, D)
-#     pos_emb = torch.randn(N, D)
-#     hard_neg_emb = torch.randn(N, D)
-
-#     print(f"\nBatch size: N={N}")
-#     print(f"Embedding dim: D={D}")
-
-#     # =========================================================================
-#     # Test 1: Default targets (no custom_targets)
-#     # =========================================================================
-#     print("\n" + "-" * 60)
-#     print("Test 1: Default targets (custom_targets=None)")
-#     print("-" * 60)
-
-#     loss_default = compute_batch_loss(model, context_emb, pos_emb, hard_neg_emb, None)
-#     print(f"Loss (default targets): {loss_default.item():.4f}")
-
-#     # =========================================================================
-#     # Test 2: Custom targets with soft label
-#     # =========================================================================
-#     print("\n" + "-" * 60)
-#     print("Test 2: Custom targets with soft label at (0, 2) = 0.6")
-#     print("-" * 60)
-
-#     # Custom targets: diagonal=1.0 (will be set by function), but (0,2)=0.6
-#     custom_targets = torch.zeros(N, N)
-#     custom_targets[0, 2] = 0.6  # Outfit 0 is a partial match for Item 2
-
-#     loss_custom = compute_batch_loss(model, context_emb, pos_emb, hard_neg_emb, custom_targets)
-#     print(f"Loss (custom targets): {loss_custom.item():.4f}")
-
-#     # =========================================================================
-#     # Verification: Reconstruct targets inside function to verify structure
-#     # =========================================================================
-#     print("\n" + "-" * 60)
-#     print("Target Matrix Verification")
-#     print("-" * 60)
-
-#     # Reconstruct what the function does internally
-#     targets_in_batch = custom_targets.clone()
-#     targets_in_batch.fill_diagonal_(1.0)  # Diagonal always 1.0
-#     hard_neg_targets = torch.zeros(N, 1)
-#     targets_reconstructed = torch.cat([targets_in_batch, hard_neg_targets], dim=1)
-
-#     print(f"\nTarget matrix shape: {tuple(targets_reconstructed.shape)} (expected: ({N}, {N+1}))")
-#     print(f"\nFirst 4 columns (in-batch targets):")
-#     print(targets_reconstructed[:, :N])
-#     print(f"\nLast column (hard neg targets):")
-#     print(targets_reconstructed[:, -1])
-
-#     # Specific verifications
-#     print("\n" + "-" * 60)
-#     print("Specific Value Checks")
-#     print("-" * 60)
-
-#     checks = [
-#         ("targets[0, 0] (diagonal)", targets_reconstructed[0, 0].item(), 1.0),
-#         ("targets[1, 1] (diagonal)", targets_reconstructed[1, 1].item(), 1.0),
-#         ("targets[2, 2] (diagonal)", targets_reconstructed[2, 2].item(), 1.0),
-#         ("targets[3, 3] (diagonal)", targets_reconstructed[3, 3].item(), 1.0),
-#         ("targets[0, 2] (custom soft)", targets_reconstructed[0, 2].item(), 0.6),
-#         ("targets[0, 1] (off-diag default)", targets_reconstructed[0, 1].item(), 0.0),
-#         ("targets[0, 4] (hard neg)", targets_reconstructed[0, 4].item(), 0.0),
-#         ("targets[1, 4] (hard neg)", targets_reconstructed[1, 4].item(), 0.0),
-#         ("targets[2, 4] (hard neg)", targets_reconstructed[2, 4].item(), 0.0),
-#         ("targets[3, 4] (hard neg)", targets_reconstructed[3, 4].item(), 0.0),
-#     ]
-
-#     all_passed = True
-#     for name, actual, expected in checks:
-#         status = "PASS" if abs(actual - expected) < 1e-6 else "FAIL"
-#         if status == "FAIL":
-#             all_passed = False
-#         print(f"  {name}: {actual} (expected {expected}) [{status}]")
-
-#     # =========================================================================
-#     # Test 3: predict_proba method
-#     # =========================================================================
-#     print("\n" + "-" * 60)
-#     print("Test 3: predict_proba method")
-#     print("-" * 60)
-
-#     # Create context items (needs sequence dimension)
-#     context_items = torch.randn(N, 3, D)  # N samples, 3 items each
-#     candidate_items = torch.randn(N, D)
-
-#     probs = model.predict_proba(context_items, candidate_items)
-#     print(f"Probabilities shape: {tuple(probs.shape)} (expected: ({N},))")
-#     print(f"Probabilities range: [{probs.min().item():.4f}, {probs.max().item():.4f}] (expected: [0, 1])")
-
-#     # Verify probabilities are in valid range
-#     probs_valid = (probs >= 0).all() and (probs <= 1).all()
-#     print(f"All probabilities in [0, 1]: {probs_valid}")
-
-#     # =========================================================================
-#     # Test 4: Gradient flow
-#     # =========================================================================
-#     print("\n" + "-" * 60)
-#     print("Test 4: Gradient flow")
-#     print("-" * 60)
-
-#     model.train()
-#     context_emb_grad = torch.randn(N, D, requires_grad=True)
-#     # Need to create fresh embeddings for gradient test
-#     context_items_grad = torch.randn(N, 3, D)
-#     context_vecs = model.encode_context(context_items_grad)
-#     loss_grad = compute_batch_loss(model, context_vecs, pos_emb, hard_neg_emb, custom_targets)
-#     loss_grad.backward()
-#     print("Gradient flow: OK (backward pass succeeded)")
-
-#     # =========================================================================
-#     # Test 5: Loss weight verification
-#     # =========================================================================
-#     print("\n" + "-" * 60)
-#     print("Test 5: Loss weight verification")
-#     print("-" * 60)
-
-#     # Reconstruct loss weights as computed in compute_batch_loss
-#     pos_scale = N
-#     loss_weights = torch.ones(N, N + 1)
-#     diag_indices = torch.arange(N)
-#     loss_weights[diag_indices, diag_indices] = pos_scale
-#     # Good match at (0, 2) with value 0.6
-#     good_match_mask = (custom_targets > 0) & (custom_targets < 1)
-#     loss_weights[:, :N][good_match_mask] = pos_scale * 0.8
-
-#     print(f"\nLoss weight matrix (N={N}, pos_scale={pos_scale}):")
-#     print(loss_weights)
-
-#     weight_checks = [
-#         ("weight[0, 0] (diagonal/perfect)", loss_weights[0, 0].item(), float(pos_scale)),
-#         ("weight[1, 1] (diagonal/perfect)", loss_weights[1, 1].item(), float(pos_scale)),
-#         ("weight[0, 2] (good match)", loss_weights[0, 2].item(), pos_scale * 0.8),
-#         ("weight[0, 1] (negative)", loss_weights[0, 1].item(), 1.0),
-#         ("weight[0, 4] (hard neg)", loss_weights[0, 4].item(), 1.0),
-#     ]
-
-#     for name, actual, expected in weight_checks:
-#         status = "PASS" if abs(actual - expected) < 1e-6 else "FAIL"
-#         if status == "FAIL":
-#             all_passed = False
-#         print(f"  {name}: {actual} (expected {expected}) [{status}]")
-
-#     # =========================================================================
-#     # Summary
-#     # =========================================================================
-#     print("\n" + "=" * 60)
-#     if all_passed:
-#         print("All verifications PASSED!")
-#     else:
-#         print("Some verifications FAILED!")
-#     print("=" * 60)
