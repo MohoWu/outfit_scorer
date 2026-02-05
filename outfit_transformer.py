@@ -11,11 +11,15 @@ Compatible with Hugging Face Transformers library:
     model = AutoModel.from_pretrained("mohowu/outfit-recommendation", trust_remote_code=True)
 """
 
+import logging
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 from transformers import PreTrainedModel, PretrainedConfig
+
+logger = logging.getLogger(__name__)
 
 
 # Category-to-slot mapping for fixed 6-slot outfit representation
@@ -423,6 +427,16 @@ class InferenceEngine:
         best_idx = int(similarities.argmax().item())
         best_sim = float(similarities[best_idx].item())
         best_id = self.slot_item_ids[slot][best_idx]
+
+        # Log top 10 similarity scores
+        top_k = min(10, len(similarities))
+        top_sims, top_indices = torch.topk(similarities, top_k)
+        top_scores = [
+            (self.slot_item_ids[slot][idx], float(sim))
+            for idx, sim in zip(top_indices.tolist(), top_sims.tolist())
+        ]
+        logger.debug(f"Slot {slot} - Best similarity: {best_sim:.4f} (item: {best_id})")
+        logger.debug(f"Slot {slot} - Top {top_k} similarities: {top_scores}")
 
         return best_id, best_sim
 
