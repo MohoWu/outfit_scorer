@@ -12,7 +12,6 @@ Compatible with Hugging Face Transformers library:
 """
 
 import logging
-import random
 
 import torch
 import torch.nn as nn
@@ -409,19 +408,21 @@ class InferenceEngine:
         self,
         prediction: Tensor,
         slot: int,
-        similarity_threshold: float = 0.8,
+        temperature: float = 0.1,
         exclude_ids: set[str] | None = None,
     ) -> tuple[str | None, float]:
         """
         Find a matching inventory item for a predicted embedding.
 
-        If any items have similarity > threshold, randomly select one of them.
-        Otherwise, return the item with highest similarity.
+        Uses softmax sampling where probability is proportional to similarity.
+        Higher similarity items have higher probability of being selected.
 
         Args:
             prediction: (768,) - Predicted embedding
             slot: Slot index to search in
-            similarity_threshold: Threshold for random selection (default: 0.8)
+            temperature: Controls randomness (lower = more deterministic, higher = more random).
+                        At temperature=0.1, high-similarity items are strongly favored.
+                        At temperature=1.0, selection is more uniform.
             exclude_ids: Set of item IDs to exclude from selection
 
         Returns:
@@ -449,49 +450,40 @@ class InferenceEngine:
             dtype=torch.bool,
             device=similarities.device,
         )
-        # Set excluded items to -inf so they won't be selected
-        similarities = similarities.masked_fill(exclude_mask, float("-inf"))
 
         # Check if any valid items remain
         valid_mask = ~exclude_mask
         if not valid_mask.any():
             return None, -1.0
 
-        # Find items above threshold (excluding excluded items)
-        above_threshold_mask = (similarities > similarity_threshold) & valid_mask
-        above_threshold_indices = torch.where(above_threshold_mask)[0]
+        # Compute softmax probabilities over valid items
+        # Set excluded items to -inf before softmax so they get 0 probability
+        masked_similarities = similarities.masked_fill(exclude_mask, float("-inf"))
+        probabilities = F.softmax(masked_similarities / temperature, dim=0)
 
-        if len(above_threshold_indices) > 0:
-            # Randomly select from items above threshold
-            selected_idx = int(random.choice(above_threshold_indices.tolist()))
-            selected_sim = float(similarities[selected_idx].item())
-            selected_id = item_ids[selected_idx]
-            logger.debug(
-                f"Slot {slot} - Randomly selected from {len(above_threshold_indices)} items "
-                f"above threshold {similarity_threshold}: {selected_id} (sim: {selected_sim:.4f})"
-            )
-        else:
-            # Fall back to highest similarity among valid items
-            selected_idx = int(similarities.argmax().item())
-            selected_sim = float(similarities[selected_idx].item())
-            selected_id = item_ids[selected_idx]
-            logger.debug(
-                f"Slot {slot} - No items above threshold {similarity_threshold}, "
-                f"using best match: {selected_id} (sim: {selected_sim:.4f})"
-            )
+        # Sample from the distribution
+        selected_idx = int(torch.multinomial(probabilities, num_samples=1).item())
+        selected_sim = float(similarities[selected_idx].item())
+        selected_id = item_ids[selected_idx]
 
-        # Log top 10 similarity scores
+        # Log selection info
+        best_idx = int(similarities.masked_fill(exclude_mask, float("-inf")).argmax().item())
+        best_sim = float(similarities[best_idx].item())
+        logger.debug(
+            f"Slot {slot} - Sampled {selected_id} (sim: {selected_sim:.4f}, "
+            f"prob: {probabilities[selected_idx]:.4f}) | "
+            f"Best was {item_ids[best_idx]} (sim: {best_sim:.4f})"
+        )
+
+        # Log top 10 similarity scores with probabilities
         top_k: int = min(10, int(valid_mask.sum().item()))
         if top_k > 0:
-            # Reset excluded items for logging (show actual similarities)
-            log_similarities = (pred_norm @ inv_norm.T).squeeze(0)
-            log_similarities = log_similarities.masked_fill(exclude_mask, float("-inf"))
-            top_sims, top_indices = torch.topk(log_similarities, top_k)
+            top_sims, top_indices = torch.topk(masked_similarities, top_k)
             top_scores = [
-                (item_ids[idx], float(sim))
+                (item_ids[idx], float(sim), float(probabilities[idx]))
                 for idx, sim in zip(top_indices.tolist(), top_sims.tolist())
             ]
-            logger.debug(f"Slot {slot} - Top {top_k} similarities: {top_scores}")
+            logger.debug(f"Slot {slot} - Top {top_k} (id, sim, prob): {top_scores}")
 
         return selected_id, selected_sim
 
