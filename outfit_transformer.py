@@ -23,13 +23,13 @@ from transformers import PreTrainedModel, PretrainedConfig
 CATEGORY_TO_SLOT = {
     # Slot 0: Top / Full Body (Primary garment)
     # TOP_CATEGORIES
-    "shirts": 0,
+    "t-shirts": 0,
     "blouses": 0,
     "tshirts": 0,
     "knitwear": 0,
-    "camisoles": 0,
-    "tanks": 0,
-    "cardigans": 3,
+    "camisole": 0,
+    "tank tops": 0,
+    "cardigans/jumpers": 3,
     "vests": 3,
     # FULL_BODY_CATEGORIES
     "dresses": 0,
@@ -40,12 +40,12 @@ CATEGORY_TO_SLOT = {
     # BOTTOM_CATEGORIES
     "trousers": 2,
     "jeans": 2,
-    "skirts": 2,
+    "skirts/shorts": 2,
     # Slot 3: Outerwear
     # OUTERWEAR_CATEGORIES
-    "coats": 3,
+    "coats/trench coats": 3,
     "jackets": 3,
-    "blazers": 3,
+    "blazers/waistcoats": 3,
     # Slot 4: Shoes
     "shoes": 4,
     "boots": 4,
