@@ -1,1 +1,5 @@
 torch>=2.0.0
+transformers>=4.44.0
+google-cloud-storage
+google-cloud-aiplatform
+google-cloud-monitoring
