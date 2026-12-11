@@ -3,3 +3,6 @@ gen-lang-client-0552444717-791211147a06.json
 .venv/
 __pycache__/
 secrets.json
+build/
+dist/
+*.egg-info/

@@ -1,106 +1,71 @@
 # Outfit Scorer
 
-A deep learning project that builds a **Context-Aware Compatibility Re-ranker for Fashion Outfits**. The system scores how well a candidate clothing item fits into an existing partial outfit using pre-computed deep embeddings.
+Self-trained outfit model research for Smart Wardrobe, an iOS app with on-device inference.
+The product supports wardrobe management, image or text similarity search, and outfit recommendations from one or a few seed items.
+Outfit scoring uses the model assets in this directory.
+All product model inference must run on the user's device, with no backend API in the current scope.
 
-## Problem Statement
+This directory is a separate Git repository.
+Its Python training and evaluation code remains available, while the FastAPI serving layer and Vertex AI deployment automation have been retired.
+Cloud storage may still be used by existing training notebooks to load data; it is not a product inference service.
 
-Given some items already selected for an outfit, rank candidate items to find the best matching next item to add.
+## Retained models and tools
 
-## Technologies
+| Path | Purpose |
+| --- | --- |
+| `models/outfit_compatibility.py` | Context-aware candidate scoring, hierarchical listwise loss, and failure prediction. |
+| `models/train_outfit_compatibility.py` | Compatibility model training, validation, and checkpoint saving/loading. |
+| `models/outfit_transformer.py` | Six-slot embedding prediction experiment, local inference engine, and model saving helpers. |
+| `models/train_outfit_transformer.py` | Transformer training, dynamic masking, validation, and checkpoint management. |
+| `models/colab_train_*.ipynb` | Existing training notebooks and experiments. |
+| `checkpoints/` | Local model artifacts, when present. |
+| `plans/`, `reflection.md` | Historical model design notes and experimental findings. |
 
-- **PyTorch** (2.0+) - Core deep learning framework
-- **Transformers** - For context aggregation
-- **Marqo-FashionSiglip** - Pre-computed 768-dimensional embeddings
-- **Google Cloud Storage** - Data loading (for Colab training)
-
-## Architecture
-
-### OutfitCompatibilityModel
-
-The main neural network consists of three components:
-
-1. **Learnable Input Scale** - Amplifies small embedding differences (initialized at 20.0)
-
-2. **Context Encoder** - Two modes available:
-   - **Transformer Mode** (`num_layers > 0`): Multi-head transformer encoder with learnable [CLS] token and positional encoding
-   - **Bypass Mode** (`num_layers = 0`): Simple masked mean pooling of context items
-
-3. **Compatibility Scoring Head** - MLP that takes context vector and candidate vector, computes element-wise product, absolute difference, and dot product, then outputs a compatibility score
-
-### Hierarchical Margin Ranking Loss
-
-The loss function implements a strict ranking hierarchy:
-- **Rank 1:** True Positives (diagonal + positive collisions)
-- **Rank 2:** Good Matches (sparse matches from lookup tables)
-- **Rank 3:** Hard/Random Negatives
-
-## Project Structure
-
-```
-outfit_scorer/
-├── outfit_compatibility.py    # Core model + loss function
-├── train.py                   # Training script & dataset handling
-├── colab_train.ipynb          # Google Colab notebook for training
-├── reflection.md              # Technical reflection on debugging journey
-├── requirements.txt           # Dependencies
-├── checkpoints/               # Saved model checkpoints
-└── plans/                     # Planning documents
-```
-
-## Data Format
-
-Expected JSON structure:
-
-```json
-{
-  "sample": [
-    {
-      "context": [[0.1, ...], [0.2, ...]],
-      "positive": [0.5, ...],
-      "hard_negative": [0.7, ...]
-    }
-  ],
-  "good_matches": {
-    "0": [2, 5, 8]
-  },
-  "positives": {
-    "0": [10, 15]
-  }
-}
-```
+Existing experiments use 768-dimensional Marqo-FashionSigLIP embeddings.
+That historical embedding choice and the six-slot prediction approach do not settle the iOS embedding model or recommendation architecture.
+The compatibility scorer supports masked context pooling or transformer aggregation, then scores candidates against the context.
+The transformer predicts embeddings for masked clothing slots and includes a local inventory-based inference engine.
 
 ## Installation
 
-```bash
-pip install -r requirements.txt
-```
-
-## Usage
-
-### Training
+From this directory, create a dedicated Python environment and install the model package:
 
 ```bash
-python train.py
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -e '.[training]'
 ```
 
-Or use the Colab notebook `colab_train.ipynb` for cloud training with Google Cloud Storage.
+The `training` extra includes Weights & Biases, imported by the transformer trainer, and Google Cloud Storage for existing notebooks.
+`python -m pip install -r requirements.txt` installs the same model and training dependencies without installing the package.
+Notebook environments can require additional notebook-specific packages.
+No serving or deployment commands are installed.
 
-### Configuration
+## Training and evaluation
 
-Key training parameters (in `train.py`):
-- Batch size: 512
-- Epochs: 200
-- Learning rate: 1e-3
-- Gradient clipping: max_norm=1.0
+Review the `CONFIG` dictionaries in each training script before running them from this directory:
 
-## Key Features
+```bash
+python models/train_outfit_compatibility.py
+python models/train_outfit_transformer.py
+```
 
-- **Hierarchical Ranking** - Uses margin ranking loss instead of binary classification to handle similar embeddings
-- **Collision-Aware Training** - Handles duplicate positive items in batches from small datasets
-- **Good Match Detection** - Supports soft target values for acceptable alternatives
-- **Flexible Architecture** - Supports both transformer and bypass modes
-- **In-Batch Negative Mining** - Computes full NxN score matrix for all pairwise combinations
+Both trainers include validation loops and checkpoint support.
+Select local input paths, output paths, device settings, and validation splits explicitly.
+The transformer trainer's existing configuration enables Weights & Biases logging; set `use_wandb` to `False` for local training without online experiment logging.
+These commands train models and can write checkpoints; they are not smoke tests.
 
-## License
+The compatibility trainer expects an `inventory.json` mapping item IDs to embedding/category records and a `relationships.json` array with context IDs, positives, good matches, hard negatives, failure targets, and target category labels.
+The transformer trainer expects the same inventory format plus an `outfits.json` array of item-ID arrays.
+See each trainer's module docstring for the exact data schema.
+The root repository's retained outfit labeling and conversion experiments prepare these datasets.
 
-MIT
+## Model saving and on-device work
+
+Keep the training checkpoints and `OutfitTransformer.save_with_code()` helper, which saves Hugging Face weights, configuration, and model source for later reuse.
+Local model loading and inventory retrieval helpers remain in `models/outfit_transformer.py`.
+These are Python research and model saving interfaces, not a verified iOS export pipeline.
+No Core ML conversion or device validation is established by this cleanup.
+The iOS architecture, model format, retrieval corpus, and models beyond the stated outfit scorer remain open decisions.
+
+Historical notes in `plans/` and `reflection.md` describe earlier experiments rather than current product requirements.

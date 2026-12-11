@@ -1,0 +1,24 @@
+[project]
+name = "outfit-scorer"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.0.0",
+    "transformers>=4.44.0",
+]
+
+[project.optional-dependencies]
+training = ["wandb", "google-cloud-storage"]
+
+[tool.setuptools]
+package-dir = {"" = "models"}
+py-modules = [
+    "outfit_compatibility",
+    "outfit_transformer",
+    "train_outfit_compatibility",
+    "train_outfit_transformer",
+]
+
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
